@@ -320,7 +320,7 @@ class ImageResolver:
         conn = sqlite3.connect(path)
         try:
             row = conn.execute(
-                "SELECT packed_info FROM MessageResourceInfo WHERE local_id = ?",
+                "SELECT packed_info FROM MessageResourceInfo WHERE message_local_id = ?",
                 (local_id,)
             ).fetchone()
             if row and row[0]:
@@ -336,20 +336,22 @@ class ImageResolver:
         """在 attach 目录下查找对应的 .dat 文件
 
         路径: attach/<md5(username)>/<YYYY-MM>/Img/<file_md5>[_t|_h].dat
+        对于群聊，图片可能在其他用户目录下，先查指定用户，找不到则全局搜索。
         """
         username_hash = hashlib.md5(username.encode()).hexdigest()
         search_base = os.path.join(self.attach_dir, username_hash)
 
-        if not os.path.isdir(search_base):
-            return []
-
-        # 在所有月份目录下搜索
         results = []
-        pattern = os.path.join(search_base, "*", "Img", f"{file_md5}*.dat")
-        for p in glob.glob(pattern):
-            results.append(p)
+        if os.path.isdir(search_base):
+            pattern = os.path.join(search_base, "*", "Img", f"{file_md5}*.dat")
+            results = sorted(glob.glob(pattern))
 
-        return sorted(results)
+        # 群聊图片存在发送者目录下，当前用户目录没找到则全局搜索
+        if not results:
+            pattern = os.path.join(self.attach_dir, "*", "*", "Img", f"{file_md5}*.dat")
+            results = sorted(glob.glob(pattern))
+
+        return results
 
     def decode_image(self, username, local_id):
         """完整流程：local_id → MD5 → .dat → 解密
