@@ -1,0 +1,7 @@
+{
+    "db_dir": "/data/wechat/db_storage",
+    "keys_file": "/data/wechat/all_keys.json",
+    "decrypted_dir": "/data/wechat/decrypted",
+    "decoded_image_dir": "/data/wechat/decoded_images",
+    "wechat_process": "WeChat"
+}
