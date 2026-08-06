@@ -20,8 +20,8 @@ elif _SYSTEM == "darwin":
     _DEFAULT_TEMPLATE_DIR = os.path.expanduser("~/Documents/xwechat_files/your_wxid/db_storage")
     _DEFAULT_PROCESS = "WeChat"
 else:
-    _DEFAULT_TEMPLATE_DIR = r"D:\xwechat_files\your_wxid\db_storage"
-    _DEFAULT_PROCESS = "Weixin.exe"
+    _DEFAULT_TEMPLATE_DIR = os.path.expanduser("~/Documents/xwechat_files/your_wxid/db_storage")
+    _DEFAULT_PROCESS = "WeChat"
 
 _DEFAULT = {
     "db_dir": _DEFAULT_TEMPLATE_DIR,

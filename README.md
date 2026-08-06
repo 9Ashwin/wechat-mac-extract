@@ -49,7 +49,7 @@ claude mcp add wechat -- $(pwd)/venv/bin/python $(pwd)/mcp_server.py
 
 ## 参考
 
-本项目派生自 [wechat-automation-local](https://github.com/lewis-liu-web/wechat-automation-local)，提取了 macOS 解密流程作为独立工具。
+本项目派生自 [wechat-automation-local](https://github.com/lewis-liu-web/wechat-automation-local)(MIT License),提取了 macOS 解密流程作为独立工具。
 
 ## 免责声明
 

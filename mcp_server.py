@@ -1,8 +1,7 @@
-r"""
-WeChat MCP Server - query WeChat messages, contacts via Claude
+r"""WeChat MCP Server - query WeChat messages, contacts via Claude
 
 Based on FastMCP (stdio transport), reuses existing decryption.
-Runs on Windows Python (needs access to D:\ WeChat databases).
+Runs on macOS (needs access to the WeChat container databases).
 """
 
 import io
@@ -47,7 +46,7 @@ else:
         "keys_file": os.path.join(SCRIPT_DIR, "all_keys.json"),
         "decrypted_dir": os.path.join(SCRIPT_DIR, "decrypted"),
         "decoded_image_dir": os.path.join(SCRIPT_DIR, "decoded_images"),
-        "wechat_process": "Weixin.exe",
+        "wechat_process": "WeChat",
         "wechat_base_dir": os.path.join(SCRIPT_DIR, "db_storage"),
     }
 

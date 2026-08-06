@@ -55,7 +55,7 @@ MCP Server 通过 launchd 守护进程自动运行：
 # 查看状态
 launchctl list | grep wechat
 # 看日志
-tail -f /Users/<user>/go/src/hyx/seat/wechat-mac-extract/logs/mcp-stderr.log
+tail -f ~/wechat-mac-extract/logs/mcp-stderr.log
 ```
 
 Tailscale Serve 隧道（后台运行）：

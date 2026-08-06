@@ -10,7 +10,7 @@ V2 文件结构:
   [aligned_aes_size bytes AES-ECB] [raw_data] [xor_size bytes XOR]
 
 文件路径格式:
-  D:\xwechat_files\<wxid>\msg\attach\<md5(username)>\<YYYY-MM>\Img\<file_md5>[_t|_h].dat
+  ~/Documents/xwechat_files/<wxid>/msg/attach/<md5(username)>/<YYYY-MM>/Img/<file_md5>[_t|_h].dat
 
 映射链:
   message_*.db (local_id) → message_resource.db (packed_info 含 MD5) → .dat 文件 → 解密
@@ -302,7 +302,7 @@ class ImageResolver:
     def __init__(self, wechat_base_dir, decoded_image_dir, cache):
         """
         Args:
-            wechat_base_dir: 微信数据根目录 (如 D:\\xwechat_files\\<wxid>)
+            wechat_base_dir: 微信数据根目录 (如 ~/Documents/xwechat_files/<wxid>)
             decoded_image_dir: 解密图片输出目录
             cache: DBCache 实例，用于解密 message_resource.db
         """
