@@ -592,6 +592,7 @@ def _format_app_message_text(content, local_type, is_group, chat_username, chat_
         return None
 
     title = _collapse_text(appmsg.findtext('title') or '')
+    url = _collapse_text(appmsg.findtext('url') or '')
     app_type_text = (appmsg.findtext('type') or '').strip()
     app_type = _parse_int(app_type_text, _parse_int(sub_type, 0))
 
@@ -616,15 +617,16 @@ def _format_app_message_text(content, local_type, is_group, chat_username, chat_
             quote_text += f"\n  ↳ {prefix}{ref_content}"
         return quote_text
 
+    url_suffix = f"\n{url}" if url else ""
     if app_type == 6:
-        return f"[文件] {title}" if title else "[文件]"
+        return f"[文件] {title}{url_suffix}" if title else f"[文件]{url_suffix}"
     if app_type == 5:
-        return f"[链接] {title}" if title else "[链接]"
+        return f"[链接] {title}{url_suffix}" if title else f"[链接]{url_suffix}"
     if app_type in (33, 36, 44):
-        return f"[小程序] {title}" if title else "[小程序]"
+        return f"[小程序] {title}{url_suffix}" if title else f"[小程序]{url_suffix}"
     if title:
-        return f"[链接/文件] {title}"
-    return "[链接/文件]"
+        return f"[链接/文件] {title}{url_suffix}"
+    return f"[链接/文件]{url_suffix}"
 
 
 def _format_voip_message_text(content):
@@ -811,6 +813,23 @@ def _build_message_filters(start_ts=None, end_ts=None, keyword=''):
     return clauses, params
 
 
+def _ro_connect(db_path):
+    """只读方式打开解密后的 DB。
+
+    用 URI mode=ro，SQLite 不会创建 journal/WAL/SHM，降低并发读取时
+    偶发 "database disk image is malformed" 的概率（微信可能同时在写原始库）。
+    若解密副本已损坏，删除缓存文件并抛出异常，下次 _cache.get 会重新解密。
+    """
+    try:
+        return sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    except sqlite3.DatabaseError:
+        try:
+            os.remove(db_path)
+        except OSError:
+            pass
+        raise
+
+
 def _query_messages(conn, table_name, start_ts=None, end_ts=None, keyword='', limit=20, offset=0, oldest_first=False):
     if not _is_safe_msg_table_name(table_name):
         raise ValueError(f'非法消息表名: {table_name}')
@@ -971,6 +990,69 @@ def _build_history_line(row, ctx, names, id_to_username):
     return create_time, f'[{time_str}] {text}'
 
 
+def _extract_app_meta(content, local_type):
+    """从 app 消息 content 提取 (title, url)。非 app 消息返回 ('', '')。"""
+    if not content or '<appmsg' not in content:
+        return '', ''
+    root = _parse_xml_root(content)
+    if root is None:
+        return '', ''
+    appmsg = root.find('.//appmsg')
+    if appmsg is None:
+        return '', ''
+    title = _collapse_text(appmsg.findtext('title') or '')
+    url = _collapse_text(appmsg.findtext('url') or '')
+    return title, url
+
+
+def _build_message_record(row, ctx, names, id_to_username):
+    """把一条消息 row 转成结构化记录，供 structured=True 时返回。
+
+    返回 (create_time, record)，与 _build_history_line/_build_search_entry
+    保持 (排序键, 值) 的形式，便于统一分页。
+    """
+    local_id, local_type, create_time, real_sender_id, content, ct = row
+    content = _decompress_content(content, ct)
+    if content is None:
+        content = '(无法解压)'
+
+    sender_from_content, text = _format_message_text(
+        local_id, local_type, content, ctx['is_group'], ctx['username'], ctx['display_name'], names
+    )
+    base_type, _ = _split_msg_type(local_type)
+
+    sender_wxid = sender_from_content or ''
+    if real_sender_id:
+        try:
+            rid = int(real_sender_id)
+        except (TypeError, ValueError):
+            sender_wxid = str(real_sender_id) or sender_wxid
+        else:
+            sender_wxid = id_to_username.get(rid, sender_wxid) or sender_wxid
+
+    sender_name = _resolve_sender_label(
+        real_sender_id, sender_from_content, ctx['is_group'],
+        ctx['username'], ctx['display_name'], names, id_to_username,
+    )
+    title, url = _extract_app_meta(content, local_type)
+
+    record = {
+        'local_id': local_id,
+        'timestamp': create_time,
+        'msg_type': base_type,
+        'msg_type_name': format_msg_type(local_type),
+        'sender_wxid': sender_wxid,
+        'sender_name': sender_name,
+        'session': ctx['username'],
+        'session_name': ctx['display_name'],
+        'content': text,
+    }
+    if title or url:
+        record['title'] = title
+        record['url'] = url
+    return create_time, record
+
+
 def _get_chat_message_tables(ctx):
     if ctx.get('message_tables'):
         return ctx['message_tables']
@@ -1010,7 +1092,7 @@ def _page_ranked_entries(entries, limit, offset, oldest_first=False):
     return paged
 
 
-def _collect_chat_history_lines(ctx, names, start_ts=None, end_ts=None, limit=20, offset=0, oldest_first=False):
+def _collect_chat_history_lines(ctx, names, start_ts=None, end_ts=None, limit=20, offset=0, oldest_first=False, builder=_build_history_line):
     collected = []
     failures = []
     candidate_limit = _candidate_page_size(limit, offset)
@@ -1018,7 +1100,7 @@ def _collect_chat_history_lines(ctx, names, start_ts=None, end_ts=None, limit=20
 
     for table_ctx in _iter_table_contexts(ctx):
         try:
-            with closing(sqlite3.connect(table_ctx['db_path'])) as conn:
+            with closing(_ro_connect(table_ctx['db_path'])) as conn:
                 id_to_username = _load_name2id_maps(conn)
                 fetch_offset = 0
                 collected_before_table = len(collected)
@@ -1039,7 +1121,7 @@ def _collect_chat_history_lines(ctx, names, start_ts=None, end_ts=None, limit=20
 
                     for row in rows:
                         try:
-                            collected.append(_build_history_line(row, table_ctx, names, id_to_username))
+                            collected.append(builder(row, table_ctx, names, id_to_username))
                         except Exception as e:
                             failures.append(
                                 f"{table_ctx['display_name']} local_id={row[0]} create_time={row[2]}: {e}"
@@ -1056,7 +1138,7 @@ def _collect_chat_history_lines(ctx, names, start_ts=None, end_ts=None, limit=20
     return [line for _, line in paged], failures
 
 
-def _collect_chat_search_entries(ctx, names, keyword, start_ts=None, end_ts=None, candidate_limit=20):
+def _collect_chat_search_entries(ctx, names, keyword, start_ts=None, end_ts=None, candidate_limit=20, builder=_build_search_entry):
     collected = []
     failures = []
     contexts_by_db = {}
@@ -1065,7 +1147,7 @@ def _collect_chat_search_entries(ctx, names, keyword, start_ts=None, end_ts=None
 
     for db_path, db_contexts in contexts_by_db.items():
         try:
-            with closing(sqlite3.connect(db_path)) as conn:
+            with closing(_ro_connect(db_path)) as conn:
                 db_entries, db_failures = _collect_search_entries(
                     conn,
                     db_contexts,
@@ -1074,6 +1156,7 @@ def _collect_chat_search_entries(ctx, names, keyword, start_ts=None, end_ts=None
                     start_ts=start_ts,
                     end_ts=end_ts,
                     candidate_limit=candidate_limit,
+                    builder=builder,
                 )
                 collected.extend(db_entries)
                 failures.extend(db_failures)
@@ -1113,7 +1196,7 @@ def _load_search_contexts_from_db(conn, db_path, names):
     return contexts
 
 
-def _collect_search_entries(conn, contexts, names, keyword, start_ts=None, end_ts=None, candidate_limit=20):
+def _collect_search_entries(conn, contexts, names, keyword, start_ts=None, end_ts=None, candidate_limit=20, builder=_build_search_entry):
     collected = []
     failures = []
     id_to_username = _load_name2id_maps(conn)
@@ -1139,7 +1222,7 @@ def _collect_search_entries(conn, contexts, names, keyword, start_ts=None, end_t
                 fetch_offset += len(rows)
 
                 for row in rows:
-                    formatted = _build_search_entry(row, ctx, names, id_to_username)
+                    formatted = builder(row, ctx, names, id_to_username)
                     if formatted:
                         collected.append(formatted)
                         if len(collected) - collected_before_table >= candidate_limit:
@@ -1157,9 +1240,10 @@ def _page_search_entries(entries, limit, offset):
     return _page_ranked_entries(entries, limit, offset)
 
 
-def _search_single_chat(ctx, keyword, start_ts, end_ts, start_time, end_time, limit, offset):
+def _search_single_chat(ctx, keyword, start_ts, end_ts, start_time, end_time, limit, offset, structured=False):
     names = get_contact_names()
     candidate_limit = _candidate_page_size(limit, offset)
+    builder = _build_message_record if structured else _build_search_entry
 
     entries, failures = _collect_chat_search_entries(
         ctx,
@@ -1168,9 +1252,13 @@ def _search_single_chat(ctx, keyword, start_ts, end_ts, start_time, end_time, li
         start_ts=start_ts,
         end_ts=end_ts,
         candidate_limit=candidate_limit,
+        builder=builder,
     )
 
     paged = _page_search_entries(entries, limit, offset)
+
+    if structured:
+        return [item[1] for item in paged]
 
     if not paged:
         if failures:
@@ -1185,7 +1273,7 @@ def _search_single_chat(ctx, keyword, start_ts, end_ts, start_time, end_time, li
     return header + ":\n\n" + "\n\n".join(item[1] for item in paged)
 
 
-def _search_multiple_chats(chat_names, keyword, start_ts, end_ts, start_time, end_time, limit, offset):
+def _search_multiple_chats(chat_names, keyword, start_ts, end_ts, start_time, end_time, limit, offset, structured=False):
     try:
         resolved_contexts, unresolved, missing_tables = _resolve_chat_contexts(chat_names)
     except ValueError as e:
@@ -1202,6 +1290,7 @@ def _search_multiple_chats(chat_names, keyword, start_ts, end_ts, start_time, en
 
     names = get_contact_names()
     candidate_limit = _candidate_page_size(limit, offset)
+    builder = _build_message_record if structured else _build_search_entry
     collected = []
     failures = []
     for ctx in resolved_contexts:
@@ -1212,11 +1301,15 @@ def _search_multiple_chats(chat_names, keyword, start_ts, end_ts, start_time, en
             start_ts=start_ts,
             end_ts=end_ts,
             candidate_limit=candidate_limit,
+            builder=builder,
         )
         collected.extend(chat_entries)
         failures.extend(chat_failures)
 
     paged = _page_search_entries(collected, limit, offset)
+
+    if structured:
+        return [item[1] for item in paged]
 
     notes = []
     if unresolved:
@@ -1245,11 +1338,12 @@ def _search_multiple_chats(chat_names, keyword, start_ts, end_ts, start_time, en
     return header + ":\n\n" + "\n\n".join(item[1] for item in paged)
 
 
-def _search_all_messages(keyword, start_ts, end_ts, start_time, end_time, limit, offset):
+def _search_all_messages(keyword, start_ts, end_ts, start_time, end_time, limit, offset, structured=False):
     names = get_contact_names()
     collected = []
     failures = []
     candidate_limit = _candidate_page_size(limit, offset)
+    builder = _build_message_record if structured else _build_search_entry
 
     for rel_key in MSG_DB_KEYS:
         path = _cache.get(rel_key)
@@ -1257,7 +1351,7 @@ def _search_all_messages(keyword, start_ts, end_ts, start_time, end_time, limit,
             continue
 
         try:
-            with closing(sqlite3.connect(path)) as conn:
+            with closing(_ro_connect(path)) as conn:
                 contexts = _load_search_contexts_from_db(conn, path, names)
                 db_entries, db_failures = _collect_search_entries(
                     conn,
@@ -1267,6 +1361,7 @@ def _search_all_messages(keyword, start_ts, end_ts, start_time, end_time, limit,
                     start_ts=start_ts,
                     end_ts=end_ts,
                     candidate_limit=candidate_limit,
+                    builder=builder,
                 )
                 collected.extend(db_entries)
                 failures.extend(db_failures)
@@ -1274,6 +1369,9 @@ def _search_all_messages(keyword, start_ts, end_ts, start_time, end_time, limit,
             failures.append(f"{rel_key}: {e}")
 
     paged = _page_search_entries(collected, limit, offset)
+
+    if structured:
+        return [item[1] for item in paged]
 
     if not paged:
         header = f"未找到包含 \"{keyword}\" 的消息"
@@ -1293,19 +1391,35 @@ def _search_all_messages(keyword, start_ts, end_ts, start_time, end_time, limit,
 
 # ============ MCP Server ============
 
-mcp = FastMCP("wechat", instructions="查询微信消息、联系人等数据")
+mcp = FastMCP("wechat", instructions="查询微信消息、联系人等数据", host="0.0.0.0")
 
 # 新消息追踪
 _last_check_state = {}  # {username: last_timestamp}
 
 
+def _classify_session(username):
+    """根据 username 判断会话类型：group/official_account/file_helper/system/contact"""
+    if not username:
+        return 'contact'
+    if '@chatroom' in username:
+        return 'group'
+    if username.startswith('gh_'):
+        return 'official_account'
+    if username == 'filehelper':
+        return 'file_helper'
+    if username in ('weixin', 'qqmail', 'floatbottle', 'openwcpsession'):
+        return 'system'
+    return 'contact'
+
+
 @mcp.tool()
-def get_recent_sessions(limit: int = 20) -> str:
-    """获取微信最近会话列表，包含最新消息摘要、未读数、时间等。
+def get_recent_sessions(limit: int = 20, structured: bool = False) -> "str | list[dict]":
+    """获取微信最近会话列表，包含最新消息摘要、未读数、时间、会话类型等。
     用于了解最近有哪些人/群在聊天。
 
     Args:
         limit: 返回的会话数量，默认20
+        structured: 为 True 时返回结构化 JSON 数组（含 username/session_type/unread_count/summary/last_timestamp 等字段），公众号识别用 session_type=official_account
     """
     path = _cache.get(os.path.join("session", "session.db"))
     if not path:
@@ -1327,6 +1441,7 @@ def get_recent_sessions(limit: int = 20) -> str:
         username, unread, summary, ts, msg_type, sender, sender_name = r
         display = names.get(username, username)
         is_group = '@chatroom' in username
+        session_type = _classify_session(username)
 
         if isinstance(summary, bytes):
             try:
@@ -1340,11 +1455,28 @@ def get_recent_sessions(limit: int = 20) -> str:
         if is_group and sender:
             sender_display = names.get(sender, sender_name or sender)
 
+        if structured:
+            results.append({
+                'username': username,
+                'name': display,
+                'session_type': session_type,
+                'unread_count': unread or 0,
+                'summary': summary or '',
+                'last_timestamp': ts,
+                'last_msg_type': msg_type,
+                'last_msg_type_name': format_msg_type(msg_type),
+                'last_sender': sender_display,
+            })
+            continue
+
         time_str = datetime.fromtimestamp(ts).strftime('%m-%d %H:%M')
+        type_tag = {
+            'group': '群', 'official_account': '公众号', 'file_helper': '文件传输助手', 'system': '系统',
+        }.get(session_type, '')
 
         entry = f"[{time_str}] {display}"
-        if is_group:
-            entry += " [群]"
+        if type_tag:
+            entry += f" [{type_tag}]"
         if unread and unread > 0:
             entry += f" ({unread}条未读)"
         entry += f"\n  {format_msg_type(msg_type)}: "
@@ -1354,11 +1486,13 @@ def get_recent_sessions(limit: int = 20) -> str:
 
         results.append(entry)
 
+    if structured:
+        return results
     return f"最近 {len(results)} 个会话:\n\n" + "\n\n".join(results)
 
 
 @mcp.tool()
-def get_chat_history(chat_name: str, limit: int = 50, offset: int = 0, start_time: str = "", end_time: str = "", oldest_first: bool = False) -> str:
+def get_chat_history(chat_name: str, limit: int = 50, offset: int = 0, start_time: str = "", end_time: str = "", oldest_first: bool = False, structured: bool = False) -> "str | list[dict]":
     """获取指定聊天的消息记录。
 
     Args:
@@ -1368,6 +1502,7 @@ def get_chat_history(chat_name: str, limit: int = 50, offset: int = 0, start_tim
         start_time: 起始时间，支持 YYYY-MM-DD / YYYY-MM-DD HH:MM / YYYY-MM-DD HH:MM:SS
         end_time: 结束时间，支持 YYYY-MM-DD / YYYY-MM-DD HH:MM / YYYY-MM-DD HH:MM:SS
         oldest_first: 为 True 时返回最早的消息（默认 False 返回最新消息）
+        structured: 为 True 时返回结构化 JSON 数组（每条含 local_id/timestamp/msg_type/sender_wxid/content/url 等字段）
     """
     try:
         _validate_pagination(limit, offset, limit_max=None)
@@ -1390,7 +1525,11 @@ def get_chat_history(chat_name: str, limit: int = 50, offset: int = 0, start_tim
         limit=limit,
         offset=offset,
         oldest_first=oldest_first,
+        builder=_build_message_record if structured else _build_history_line,
     )
+
+    if structured:
+        return lines
 
     if not lines:
         if failures:
@@ -1415,7 +1554,8 @@ def search_messages(
     end_time: str = "",
     limit: int = 20,
     offset: int = 0,
-) -> str:
+    structured: bool = False,
+) -> "str | list[dict]":
     """搜索消息内容，支持全库、单个聊天对象、多个聊天对象，以及时间范围和分页。
 
     Args:
@@ -1425,6 +1565,7 @@ def search_messages(
         end_time: 结束时间，可为空
         limit: 返回的结果数量，默认20，最大500
         offset: 分页偏移量，默认0
+        structured: 为 True 时返回结构化 JSON 数组（每条含 local_id/timestamp/msg_type/sender_wxid/content/url 等字段），便于去重和增量同步
     """
     if not keyword or len(keyword) < 1:
         return "请提供搜索关键词"
@@ -1452,6 +1593,7 @@ def search_messages(
             end_time,
             limit,
             offset,
+            structured=structured,
         )
 
     if len(chat_names) > 1:
@@ -1464,6 +1606,7 @@ def search_messages(
             end_time,
             limit,
             offset,
+            structured=structured,
         )
 
     return _search_all_messages(
@@ -1474,6 +1617,7 @@ def search_messages(
         end_time,
         limit,
         offset,
+        structured=structured,
     )
 
 @mcp.tool()
@@ -2063,4 +2207,17 @@ def transcribe_voice(chat_name: str, local_id: int) -> str:
 
 
 if __name__ == "__main__":
-    mcp.run()
+    import argparse
+    parser = argparse.ArgumentParser(description="WeChat MCP Server")
+    parser.add_argument("--http", action="store_true", help="使用 HTTP 传输模式（默认 stdio）")
+    parser.add_argument("--host", default="127.0.0.1", help="HTTP 模式监听地址（默认 127.0.0.1）")
+    parser.add_argument("--port", type=int, default=8000, help="HTTP 模式监听端口（默认 8000）")
+    args = parser.parse_args()
+
+    if args.http:
+        mcp.settings.host = args.host
+        mcp.settings.port = args.port
+        print(f"[MCP] HTTP mode listening on {args.host}:{args.port}", flush=True)
+        mcp.run(transport="streamable-http")
+    else:
+        mcp.run()

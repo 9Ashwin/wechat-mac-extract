@@ -7,3 +7,5 @@ find_all_keys_macos
 __pycache__/
 *.pyc
 .DS_Store
+.idea
+logs/
