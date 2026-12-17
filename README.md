@@ -51,6 +51,10 @@ claude mcp add wechat -- $(pwd)/venv/bin/python $(pwd)/mcp_server.py
 
 本项目派生自 [wechat-automation-local](https://github.com/lewis-liu-web/wechat-automation-local)(MIT License),提取了 macOS 解密流程作为独立工具。
 
+## 许可
+
+MIT，见 [LICENSE](LICENSE)。
+
 ## 免责声明
 
 本工具仅用于解密自己的微信数据，请遵守相关法律法规。
